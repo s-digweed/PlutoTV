@@ -1,0 +1,100 @@
+name: Auto Pluto Update
+
+on:
+  schedule:
+    # Every 3 hours, at :25 past. Deliberately OFF the top of the hour:
+    # GitHub's scheduler is busiest at :00, where runs get delayed or dropped
+    # (that's why your hourly runs weren't landing hourly).
+    - cron: '25 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run at a time: every run force-pushes a fresh single commit, so a manual
+# run and a scheduled run must queue, never race.
+concurrency:
+  group: plutotv
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6.0.2
+        with:
+          # Push using a personal access token when one is set, so the hourly
+          # commits count as YOUR account activity and GitHub never auto-disables
+          # the schedule after 60 days of "inactivity". Falls back to the default
+          # token if the KEEPALIVE_PAT secret isn't configured yet, so the repo
+          # keeps working either way.
+          token: ${{ secrets.KEEPALIVE_PAT || github.token }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6.3.0
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run scraper
+        run: node index.js
+
+      - name: Gzip every XML guide and drop the raw .xml
+        run: |
+          # Compress every generated guide to <name>.xml.gz (gzip -f removes the
+          # source .xml). Covers the whole tree, not just plutotv_all.xml.
+          find . -type f -name '*.xml' -not -path './.git/*' -print0 \
+            | xargs -0 -r -n1 gzip -f
+          # Safety net: delete any raw .xml still lying around (e.g. an old one
+          # committed before this change) so only .xml.gz remains in the repo.
+          find . -type f -name '*.xml' -not -path './.git/*' -delete
+
+      - name: Commit files (single commit, no history)
+        run: |
+          # main is kept as ONE commit holding the latest files: each run
+          # replaces it instead of adding to it, so the repo never bloats again.
+          # The push still uses KEEPALIVE_PAT (set at checkout), so it counts
+          # as your activity and the schedule is never auto-disabled.
+          git config --global user.name "github-actions"
+          git config --global user.email "actions@github.com"
+
+          # Park the generated files outside the repo
+          STAGE="$RUNNER_TEMP/out"
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp -r output "$STAGE/"
+
+          for attempt in 1 2 3; do
+            # Start from the LATEST main, so a script edit pushed mid-run is kept
+            git fetch --depth 1 origin main
+            REMOTE=$(git rev-parse FETCH_HEAD)
+            git checkout -q -f --detach "$REMOTE"
+            git clean -fdq
+            rm -rf output
+            cp -r "$STAGE/output" .
+            # same safety net as before: only .xml.gz guides, never raw .xml
+            find . -type f -name '*.xml' -not -path './.git/*' -delete
+
+            git add -A
+            if git diff --cached --quiet "$REMOTE"; then
+              echo "No changes"
+              exit 0
+            fi
+
+            # One parentless commit = no history kept
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -m "Auto update playlist")
+
+            # Only replace main if nobody pushed since the fetch above
+            if git push --force-with-lease=main:"$REMOTE" origin "$NEW":refs/heads/main; then
+              echo "Pushed single commit $NEW"
+              exit 0
+            fi
+            echo "main moved during the run – retrying ($attempt/3)"
+            sleep 5
+          done
+          echo "::error::Could not push after 3 attempts"
+          exit 1
